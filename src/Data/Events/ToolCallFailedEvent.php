@@ -8,7 +8,7 @@ final readonly class ToolCallFailedEvent
 {
     public function __construct(
         public string $toolName,
-        public mixed $error,
+        public int $durationMs,
     )
     {
     }
@@ -17,7 +17,7 @@ final readonly class ToolCallFailedEvent
     {
         return new self(
             toolName: $data[ 'tool_name' ],
-            error: $data[ 'error' ] ?? null,
+            durationMs: $data[ 'duration_ms' ],
         );
     }
 
@@ -25,7 +25,7 @@ final readonly class ToolCallFailedEvent
     {
         return [
             'tool_name' => $this->toolName,
-            'error' => $this->error,
+            'duration_ms' => $this->durationMs,
         ];
     }
 }

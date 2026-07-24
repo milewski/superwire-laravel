@@ -7,11 +7,11 @@ namespace Superwire\Laravel\Data\Events;
 final readonly class AgentLoopStartedEvent
 {
     /**
-     * @param list<array{iteration_index:int, bindings:array<string,mixed>}> $iterations
+     * @param list<string> $bindingNames
      */
     public function __construct(
         public int $iterationCount,
-        public array $iterations,
+        public array $bindingNames,
     )
     {
     }
@@ -19,8 +19,8 @@ final readonly class AgentLoopStartedEvent
     public static function fromArray(array $data): self
     {
         return new self(
-            iterationCount: $data[ 'iteration_count' ] ?? count($data[ 'iterations' ] ?? []),
-            iterations: $data[ 'iterations' ] ?? [],
+            iterationCount: $data[ 'iteration_count' ],
+            bindingNames: $data[ 'binding_names' ],
         );
     }
 
@@ -28,7 +28,7 @@ final readonly class AgentLoopStartedEvent
     {
         return [
             'iteration_count' => $this->iterationCount,
-            'iterations' => $this->iterations,
+            'binding_names' => $this->bindingNames,
         ];
     }
 }

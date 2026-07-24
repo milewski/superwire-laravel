@@ -7,19 +7,25 @@ namespace Superwire\Laravel\Runtime;
 use Generator;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
+use JsonException;
 use RuntimeException;
+use Superwire\Laravel\Data\ExecutorDiagnostic;
 use Superwire\Laravel\Contracts\WorkflowExecutor;
 use Superwire\Laravel\Enums\ExecutorEventKind;
-use Superwire\Laravel\Runtime\WorkflowFormatResult;
 
 class RemoteWorkflowExecutor implements WorkflowExecutor
 {
+    private readonly ExecutorRuntimeLimits $limits;
+
     public function __construct(
         private string $baseUrl,
         private int $timeout,
+        ?ExecutorRuntimeLimits $limits = null,
     )
     {
+        $this->limits = $limits ?? new ExecutorRuntimeLimits();
     }
 
     /**
@@ -30,24 +36,21 @@ class RemoteWorkflowExecutor implements WorkflowExecutor
         $response = $this->jsonClient()->post("{$this->baseUrl}/execute", $this->payload($sourceBase64, $input, $secrets, $cacheKey));
 
         if ($response->failed()) {
-
-            throw new RuntimeException($this->formatMissingValueErrorMessage(sprintf(
-                'Workflow execution failed with status %d: %s',
-                $response->status(),
-                $response->body(),
-            )));
-
+            throw $this->executionFailureException($response, 'Workflow execution failed');
         }
 
-        $json = $response->json();
+        $responsePayload = $this->successfulResponsePayload($response, 'Workflow execution');
+
+        if (!array_key_exists('output', $responsePayload)) {
+            throw new RuntimeException('Workflow execution returned a malformed successful response.');
+        }
 
         return new WorkflowResult(
-            output: $json[ 'output' ] ?? null,
-            history: [],
-            context: [
-                'input' => $input,
-                'secrets' => $secrets,
-            ],
+            output: $responsePayload[ 'output' ],
+            context: new WorkflowResultContext(
+                inputCount: count($input),
+                cacheKeyProvided: $this->hasCacheKey($cacheKey),
+            ),
         );
     }
 
@@ -64,16 +67,33 @@ class RemoteWorkflowExecutor implements WorkflowExecutor
         ));
 
         if ($response->failed()) {
-
-            throw new RuntimeException($this->formatMissingValueErrorMessage(sprintf(
-                'Workflow stream request failed with status %d: %s',
-                $response->status(),
-                $response->body(),
-            )));
-
+            throw $this->executionFailureException($response, 'Workflow stream request failed');
         }
 
-        yield from SseResponse::parse($response);
+        $runIdentifier = $response->header('x-superwire-run-id');
+        $contentType = $response->header('Content-Type');
+
+        if (!is_string($runIdentifier) || trim($runIdentifier) === '') {
+            throw $this->streamProtocolException('Workflow stream response is missing `x-superwire-run-id`.', null);
+        }
+
+        if (!is_string($contentType) || strtolower(trim(explode(';', $contentType, 2)[ 0 ])) !== 'text/event-stream') {
+            throw $this->streamProtocolException('Workflow stream response has an invalid content type.', $runIdentifier);
+        }
+
+        $responseBody = $response->toPsrResponse()->getBody();
+
+        try {
+            yield from SseResponse::parse(
+                $responseBody,
+                runIdentifier: $runIdentifier,
+                limits: $this->limits,
+            );
+        } catch (ExecutorProtocolException $exception) {
+            throw $this->streamProtocolException($exception->getMessage(), $runIdentifier, $exception);
+        } finally {
+            $responseBody->close();
+        }
     }
 
     /**
@@ -81,35 +101,79 @@ class RemoteWorkflowExecutor implements WorkflowExecutor
      */
     public function executeStreamToResult(string $sourceBase64, array $input = [], array $secrets = [], ?string $cacheKey = null): WorkflowResult
     {
-        $events = [];
+        $history = new RetainedExecutorEventHistory($this->limits);
         $output = null;
+        $terminalEvent = null;
+        $runIdentifier = null;
 
         foreach ($this->executeStream($sourceBase64, $input, $secrets, $cacheKey) as $event) {
+            $runIdentifier = $event->runIdentifier;
 
-            $events[] = $event;
+            if ($terminalEvent !== null) {
+                throw new WorkflowExecutionException(
+                    'Workflow stream emitted an event after its terminal event.',
+                    runIdentifier: $runIdentifier,
+                    eventKind: $event->kind,
+                    eventIdentifier: $event->eventIdentifier,
+                );
+            }
+
+            $history->observe($event);
+
+            if ($event->kind === ExecutorEventKind::StreamGap) {
+                throw $this->eventFailureException($event, 'Workflow stream lost event history');
+            }
+
+            if ($event->kind === ExecutorEventKind::WorkflowFailed
+                || $event->kind === ExecutorEventKind::WorkflowCancelled) {
+                throw $this->eventFailureException($event, 'Workflow execution failed');
+            }
 
             if ($event->kind === ExecutorEventKind::WorkflowCompleted) {
                 $output = $event->output();
+                $terminalEvent = $event;
             }
+        }
 
-            if ($event->kind === ExecutorEventKind::WorkflowFailed) {
+        if ($terminalEvent === null) {
+            throw new WorkflowExecutionException(
+                'Workflow stream ended before a terminal workflow event.',
+                runIdentifier: $runIdentifier,
+            );
+        }
 
-                throw new RuntimeException($this->formatMissingValueErrorMessage(sprintf(
-                    'Workflow execution failed: %s',
-                    $event->event->message ?? 'Unknown error',
-                )));
+        $historyLimitFailure = $history->limitFailure();
 
-            }
+        if ($historyLimitFailure !== null) {
+            throw new WorkflowExecutionException(
+                sprintf('%s The terminal `%s` event was observed.', $historyLimitFailure, $terminalEvent->kind->value),
+                runIdentifier: $runIdentifier,
+                eventKind: $terminalEvent->kind,
+                eventIdentifier: $terminalEvent->eventIdentifier,
+            );
+        }
 
+        if ($runIdentifier === null || $terminalEvent->eventIdentifier === null) {
+            throw new WorkflowExecutionException(
+                'Workflow stream terminal event is missing transport identity.',
+                runIdentifier: $runIdentifier,
+                eventKind: $terminalEvent->kind,
+                eventIdentifier: $terminalEvent->eventIdentifier,
+            );
         }
 
         return new WorkflowResult(
             output: $output,
-            history: array_map(callback: static fn (ExecutorEvent $event): array => $event->toArray(), array: $events),
-            context: [
-                'input' => $input,
-                'secrets' => $secrets,
-            ],
+            history: $history->entries(),
+            context: new WorkflowResultContext(
+                inputCount: count($input),
+                cacheKeyProvided: $this->hasCacheKey($cacheKey),
+                retainedHistoryEventCount: $history->count(),
+            ),
+            transportIdentity: new WorkflowTransportIdentity(
+                runIdentifier: $runIdentifier,
+                terminalEventIdentifier: $terminalEvent->eventIdentifier,
+            ),
         );
     }
 
@@ -121,20 +185,22 @@ class RemoteWorkflowExecutor implements WorkflowExecutor
         $response = $this->client()->post("{$this->baseUrl}/validate", $this->validationPayload($sourceBase64, $secrets));
 
         if ($response->failed()) {
-
-            throw new RuntimeException($this->formatMissingValueErrorMessage(sprintf(
-                'Workflow validation failed with status %d: %s',
-                $response->status(),
-                $response->body(),
-            )));
-
+            throw $this->executionFailureException($response, 'Workflow validation failed');
         }
 
-        $json = $response->json();
+        $responsePayload = $this->successfulResponsePayload($response, 'Workflow validation');
+        $valid = $responsePayload[ 'valid' ] ?? null;
+        $details = $responsePayload[ 'details' ] ?? null;
+
+        if (!is_bool($valid) || ($details !== null && !is_string($details))) {
+            throw new RuntimeException('Workflow validation returned a malformed successful response.');
+        }
 
         return new WorkflowValidationResult(
+            valid: $valid,
+            details: $details,
             context: [
-                'secrets' => $secrets,
+                'secret_count' => count($secrets),
             ],
         );
     }
@@ -147,18 +213,21 @@ class RemoteWorkflowExecutor implements WorkflowExecutor
         $response = $this->client()->post("{$this->baseUrl}/format", $this->sourcePayload($sourceBase64));
 
         if ($response->failed()) {
-
-            throw new RuntimeException($this->formatMissingValueErrorMessage(sprintf(
-                'Workflow formatting failed with status %d: %s',
-                $response->status(),
-                $response->body(),
-            )));
-
+            throw $this->executionFailureException($response, 'Workflow formatting failed');
         }
 
-        $json = $response->json();
+        $responsePayload = $this->successfulResponsePayload($response, 'Workflow formatting');
+        $valid = $responsePayload[ 'valid' ] ?? null;
+        $formattedSource = $responsePayload[ 'formatted_workflow_source' ] ?? null;
 
-        return new WorkflowFormatResult(formattedSource: $json[ 'formatted_workflow_source' ] ?? '');
+        if (!is_bool($valid) || !is_string($formattedSource)) {
+            throw new RuntimeException('Workflow formatting returned a malformed successful response.');
+        }
+
+        return new WorkflowFormatResult(
+            valid: $valid,
+            formattedSource: $formattedSource,
+        );
     }
 
     private function client(): PendingRequest
@@ -174,6 +243,11 @@ class RemoteWorkflowExecutor implements WorkflowExecutor
     private function eventStreamClient(): PendingRequest
     {
         return $this->client()->accept('text/event-stream');
+    }
+
+    private function hasCacheKey(?string $cacheKey): bool
+    {
+        return $cacheKey !== null && trim($cacheKey) !== '';
     }
 
     /**
@@ -213,6 +287,100 @@ class RemoteWorkflowExecutor implements WorkflowExecutor
             'workflow_source_base64' => $sourceBase64,
             'secrets' => $secrets ?: (object) [],
         ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function successfulResponsePayload(Response $response, string $operationDescription): array
+    {
+        try {
+            $decodedResponse = json_decode($response->body(), true, 512, JSON_THROW_ON_ERROR);
+        } catch (JsonException $exception) {
+            throw new RuntimeException(
+                sprintf('%s returned malformed JSON in a successful response: %s', $operationDescription, $exception->getMessage()),
+                previous: $exception,
+            );
+        }
+
+        if (!is_array($decodedResponse) || !str_starts_with(ltrim($response->body()), '{')) {
+            throw new RuntimeException(sprintf('%s returned a successful response that was not a JSON object.', $operationDescription));
+        }
+
+        return $decodedResponse;
+    }
+
+    private function executionFailureException(Response $response, string $operationDescription): WorkflowExecutionException
+    {
+        try {
+            $decodedResponse = json_decode($response->body(), true, 512, JSON_THROW_ON_ERROR);
+
+            if (!is_array($decodedResponse) || !str_starts_with(ltrim($response->body()), '{')) {
+                throw new ExecutorProtocolException('Executor error response must be a JSON object.');
+            }
+
+            $errorPayload = $decodedResponse[ 'error' ] ?? null;
+
+            if (!is_array($errorPayload)) {
+                throw new ExecutorProtocolException('Executor error response requires an `error` diagnostic object.');
+            }
+
+            $diagnostic = ExecutorDiagnostic::fromArray($errorPayload);
+        } catch (JsonException|ExecutorProtocolException $exception) {
+            return new WorkflowExecutionException(
+                sprintf(
+                    '%s with status %d returned a malformed typed error envelope: %s',
+                    $operationDescription,
+                    $response->status(),
+                    $exception->getMessage(),
+                ),
+                httpStatus: $response->status(),
+                previous: $exception,
+            );
+        }
+
+        $message = sprintf(
+            '%s with status %d: %s',
+            $operationDescription,
+            $response->status(),
+            $diagnostic->message,
+        );
+
+        return new WorkflowExecutionException(
+            $this->formatMissingValueErrorMessage($message),
+            diagnostic: $diagnostic,
+            httpStatus: $response->status(),
+        );
+    }
+
+    private function eventFailureException(ExecutorEvent $event, string $operationDescription): WorkflowExecutionException
+    {
+        $failureMessage = $event->diagnostic?->message ?? $event->message ?? 'workflow terminated without a diagnostic';
+
+        return new WorkflowExecutionException(
+            $this->formatMissingValueErrorMessage(sprintf('%s: %s', $operationDescription, $failureMessage)),
+            diagnostic: $event->diagnostic,
+            runIdentifier: $event->runIdentifier,
+            eventKind: $event->kind,
+            eventIdentifier: $event->eventIdentifier,
+        );
+    }
+
+    private function streamProtocolException(
+        string $message,
+        ?string $runIdentifier,
+        ?ExecutorProtocolException $previous = null,
+    ): WorkflowExecutionException
+    {
+        return new WorkflowExecutionException(
+            sprintf('Workflow stream protocol failure: %s', $message),
+            runIdentifier: $runIdentifier,
+            eventKind: $previous?->eventKind === null
+                ? null
+                : ExecutorEventKind::tryFrom($previous->eventKind),
+            eventIdentifier: $previous?->eventIdentifier,
+            previous: $previous,
+        );
     }
 
     private function formatMissingValueErrorMessage(string $message): string

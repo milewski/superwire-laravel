@@ -6,10 +6,12 @@ namespace Superwire\Laravel\Data\Events;
 
 final readonly class McpToolValidationStartedEvent
 {
+    /**
+     * @param list<string> $argumentNames
+     */
     public function __construct(
         public string $toolName,
-        public mixed $arguments,
-        public mixed $inputSchema,
+        public array $argumentNames,
     )
     {
     }
@@ -18,8 +20,7 @@ final readonly class McpToolValidationStartedEvent
     {
         return new self(
             toolName: $data[ 'tool_name' ],
-            arguments: $data[ 'arguments' ] ?? $data[ 'params' ] ?? null,
-            inputSchema: $data[ 'input_schema' ] ?? null,
+            argumentNames: $data[ 'argument_names' ],
         );
     }
 
@@ -27,9 +28,7 @@ final readonly class McpToolValidationStartedEvent
     {
         return [
             'tool_name' => $this->toolName,
-            'arguments' => $this->arguments,
-            'params' => $this->arguments,
-            'input_schema' => $this->inputSchema,
+            'argument_names' => $this->argumentNames,
         ];
     }
 }

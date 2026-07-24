@@ -4,38 +4,29 @@ declare(strict_types = 1);
 
 namespace Superwire\Laravel\Tests\Runtime;
 
-use Superwire\Laravel\Data\Events\AgentCompletedEvent;
-use Superwire\Laravel\Data\Events\AgentFileCreatedEvent;
-use Superwire\Laravel\Data\Events\AgentFileDeletedEvent;
-use Superwire\Laravel\Data\Events\AgentLoopCompletedEvent;
-use Superwire\Laravel\Data\Events\AgentLoopStartedEvent;
-use Superwire\Laravel\Data\Events\AgentStartedEvent;
-use Superwire\Laravel\Data\Events\ContextCompactionCompletedEvent;
-use Superwire\Laravel\Data\Events\ContextCompactionFailedEvent;
-use Superwire\Laravel\Data\Events\ContextCompactionStartedEvent;
-use Superwire\Laravel\Data\Events\McpCallCompletedEvent;
-use Superwire\Laravel\Data\Events\McpCallFailedEvent;
-use Superwire\Laravel\Data\Events\McpCallStartedEvent;
-use Superwire\Laravel\Data\Events\McpToolSchemaFetchCompletedEvent;
-use Superwire\Laravel\Data\Events\McpToolSchemaFetchFailedEvent;
-use Superwire\Laravel\Data\Events\McpToolSchemaFetchStartedEvent;
-use Superwire\Laravel\Data\Events\McpToolValidationCompletedEvent;
-use Superwire\Laravel\Data\Events\McpToolValidationFailedEvent;
-use Superwire\Laravel\Data\Events\McpToolValidationStartedEvent;
-use Superwire\Laravel\Data\Events\ToolCallCompletedEvent;
-use Superwire\Laravel\Data\Events\ToolCallFailedEvent;
-use Superwire\Laravel\Data\Events\ToolCallStartedEvent;
-use Superwire\Laravel\Data\Events\WorkflowCompletedEvent;
-use Superwire\Laravel\Data\Events\WorkflowFailedEvent;
-use Superwire\Laravel\Data\Events\WorkflowPlannedEvent;
-use Superwire\Laravel\Data\Events\WorkflowStartedEvent;
+use PHPUnit\Framework\Attributes\DataProvider;
+use Superwire\Laravel\Data\ExecutorDiagnostic;
+use Superwire\Laravel\Enums\CacheOperation;
+use Superwire\Laravel\Enums\DiagnosticSeverity;
+use Superwire\Laravel\Enums\ExecutorDiagnosticSubjectKind;
+use Superwire\Laravel\Enums\ExecutorStage;
+use Superwire\Laravel\Runtime\ExecutorProtocolException;
 use Superwire\Laravel\Enums\ExecutorEventKind;
 use Superwire\Laravel\Runtime\ExecutorEvent;
+use Superwire\Laravel\Runtime\ExecutorRuntimeLimits;
+use Superwire\Laravel\Enums\DiagnosticRetryability;
+use Superwire\Laravel\Enums\ExecutorDiagnosticCode;
+use Superwire\Laravel\Enums\EventValueKind;
+use Superwire\Laravel\Enums\McpImportKind;
+use Superwire\Laravel\Enums\McpOperation;
 use Superwire\Laravel\Tests\TestCase;
+use UnexpectedValueException;
 
 final class ExecutorEventTest extends TestCase
 {
-    public function test_it_supports_all_executor_event_kinds(): void
+    private const int TIMESTAMP_MS = 1_750_000_000_000;
+
+    public function test_it_keeps_all_executor_event_kinds_synchronized(): void
     {
         $eventKindValues = array_map(
             static fn (ExecutorEventKind $executorEventKind): string => $executorEventKind->value,
@@ -47,6 +38,8 @@ final class ExecutorEventTest extends TestCase
             'workflow_planned',
             'agent_loop_started',
             'agent_loop_completed',
+            'agent_loop_failed',
+            'agent_loop_cancelled',
             'context_compaction_started',
             'context_compaction_completed',
             'context_compaction_failed',
@@ -54,6 +47,8 @@ final class ExecutorEventTest extends TestCase
             'agent_file_deleted',
             'agent_started',
             'agent_completed',
+            'agent_failed',
+            'agent_cancelled',
             'tool_call_started',
             'tool_call_failed',
             'tool_call_completed',
@@ -66,489 +61,670 @@ final class ExecutorEventTest extends TestCase
             'mcp_call_started',
             'mcp_call_failed',
             'mcp_call_completed',
+            'provider_attempt_started',
+            'provider_attempt_completed',
+            'provider_attempt_failed',
+            'cache_degraded',
+            'stream_gap',
             'workflow_completed',
             'workflow_failed',
+            'workflow_cancelled',
         ], $eventKindValues);
     }
 
-    public function test_it_creates_context_compaction_events(): void
+    #[DataProvider('canonicalEventProvider')]
+    public function test_it_round_trips_canonical_executor_events_without_data_loss(array $payload): void
     {
-        $started = ExecutorEvent::fromArray([
-            'kind' => 'context_compaction_started',
-            'agent_name' => 'summarize',
-            'data' => [ 'model' => 'qwen-flash', 'source_agent_name' => 'research' ],
-        ]);
-        $completed = ExecutorEvent::fromArray([
-            'kind' => 'context_compaction_completed',
-            'agent_name' => 'summarize',
-            'data' => [ 'output' => 'compact summary', 'duration_ms' => 12 ],
-        ]);
-        $failed = ExecutorEvent::fromArray([
-            'kind' => 'context_compaction_failed',
-            'agent_name' => 'summarize',
-            'message' => 'failed to compact',
-            'data' => [ 'duration_ms' => 10 ],
-        ]);
+        $event = ExecutorEvent::fromArray($payload);
 
-        $this->assertSame(ExecutorEventKind::ContextCompactionStarted, $started->kind);
-        $this->assertInstanceOf(ContextCompactionStartedEvent::class, $started->event);
-        $this->assertSame('qwen-flash', $started->event->model);
-        $this->assertSame('research', $started->event->sourceAgentName);
-
-        $this->assertSame(ExecutorEventKind::ContextCompactionCompleted, $completed->kind);
-        $this->assertInstanceOf(ContextCompactionCompletedEvent::class, $completed->event);
-        $this->assertSame('compact summary', $completed->event->output);
-        $this->assertSame(12, $completed->event->durationMs);
-
-        $this->assertSame(ExecutorEventKind::ContextCompactionFailed, $failed->kind);
-        $this->assertInstanceOf(ContextCompactionFailedEvent::class, $failed->event);
-        $this->assertSame('failed to compact', $failed->event->message);
-        $this->assertSame(10, $failed->event->durationMs);
+        $this->assertSame(
+            self::normalizeJsonValue($payload),
+            self::normalizeJsonValue($event->toArray()),
+        );
     }
 
-    public function test_it_creates_workflow_started_event(): void
+    public static function canonicalEventProvider(): iterable
     {
-        $event = ExecutorEvent::fromArray([ 'kind' => 'workflow_started' ]);
-
-        $this->assertSame(ExecutorEventKind::WorkflowStarted, $event->kind);
-        $this->assertNull($event->agentName);
-        $this->assertInstanceOf(WorkflowStartedEvent::class, $event->event);
-        $this->assertFalse($event->isTerminal());
-    }
-
-    public function test_it_creates_workflow_planned_event(): void
-    {
-        $event = ExecutorEvent::fromArray([
-            'kind' => 'workflow_planned',
-            'data' => [
-                'agent_execution_order' => [ 'analyzer', 'aggregator' ],
-                'mcp_imports' => [
-                    [ 'name' => 'res', 'kind' => 'resource', 'server_name' => 'local', 'item_name' => 'data' ],
-                ],
-                'steps' => [
-                    [
-                        'type' => 'workflow_dynamic',
-                        'calls' => [
-                            [
-                                'operation' => 'call',
-                                'target_name' => 'video_recording_answers',
-                                'server_name' => 'local',
-                                'item_name' => 'fetch_qualitative_question_answers',
-                            ],
-                        ],
-                    ],
+        yield 'workflow started' => [ self::payload(ExecutorEventKind::WorkflowStarted) ];
+        yield 'workflow planned' => [ self::payload(ExecutorEventKind::WorkflowPlanned, [
+            'agent_execution_order' => [ 'researcher', 'writer' ],
+            'mcp_imports' => [
+                [
+                    'name' => 'readme',
+                    'kind' => 'resource',
+                    'server_name' => 'filesystem',
+                    'item_name' => 'README.md',
                 ],
             ],
-        ]);
-
-        $this->assertSame(ExecutorEventKind::WorkflowPlanned, $event->kind);
-        $this->assertInstanceOf(WorkflowPlannedEvent::class, $event->event);
-        $this->assertSame([ 'analyzer', 'aggregator' ], $event->event->agentExecutionOrder);
-        $this->assertCount(1, $event->event->mcpImports);
-        $this->assertSame('res', $event->event->mcpImports[ 0 ]->name);
-        $this->assertSame('video_recording_answers', $event->event->steps[ 0 ][ 'calls' ][ 0 ][ 'target_name' ]);
-    }
-
-    public function test_it_creates_agent_started_event(): void
-    {
-        $event = ExecutorEvent::fromArray([
-            'kind' => 'agent_started',
-            'agent_name' => 'analyzer',
-            'data' => [ 'model' => 'gpt-4', 'tools' => [ 'tool_a', 'tool_b' ], 'iteration_index' => 2 ],
-        ]);
-
-        $this->assertSame(ExecutorEventKind::AgentStarted, $event->kind);
-        $this->assertSame('analyzer', $event->agentName);
-        $this->assertInstanceOf(AgentStartedEvent::class, $event->event);
-        $this->assertSame('gpt-4', $event->event->model);
-        $this->assertSame([ 'tool_a', 'tool_b' ], $event->event->tools);
-        $this->assertSame(2, $event->event->iterationIndex);
-    }
-
-    public function test_it_creates_agent_file_events(): void
-    {
-        $created = ExecutorEvent::fromArray([
-            'kind' => 'agent_file_created',
-            'agent_name' => 'reviewer',
-            'data' => [
-                'file_id' => 'file-fe-test',
-                'filename' => 'example.json',
-                'purpose' => 'file-extract',
-                'bytes' => 19,
+            'steps' => [ [ 'type' => 'agent', 'name' => 'researcher' ] ],
+        ]) ];
+        yield 'agent loop started' => [ self::payload(
+            ExecutorEventKind::AgentLoopStarted,
+            [
+                'iteration_count' => 1,
+                'binding_names' => [ 'item' ],
             ],
-        ]);
-        $deleted = ExecutorEvent::fromArray([
-            'kind' => 'agent_file_deleted',
-            'agent_name' => 'reviewer',
-            'data' => [
-                'file_id' => 'file-fe-test',
-                'filename' => 'example.json',
-                'purpose' => 'file-extract',
-            ],
-        ]);
-
-        $this->assertSame(ExecutorEventKind::AgentFileCreated, $created->kind);
-        $this->assertSame('reviewer', $created->agentName);
-        $this->assertInstanceOf(AgentFileCreatedEvent::class, $created->event);
-        $this->assertSame('file-fe-test', $created->event->fileId);
-        $this->assertSame('example.json', $created->event->filename);
-        $this->assertSame('file-extract', $created->event->purpose);
-        $this->assertSame(19, $created->event->bytes);
-        $this->assertSame([
-            'kind' => 'agent_file_created',
-            'agent_name' => 'reviewer',
-            'data' => [
-                'file_id' => 'file-fe-test',
-                'filename' => 'example.json',
-                'purpose' => 'file-extract',
-                'bytes' => 19,
-            ],
-        ], $created->toArray());
-
-        $this->assertSame(ExecutorEventKind::AgentFileDeleted, $deleted->kind);
-        $this->assertSame('reviewer', $deleted->agentName);
-        $this->assertInstanceOf(AgentFileDeletedEvent::class, $deleted->event);
-        $this->assertSame('file-fe-test', $deleted->event->fileId);
-        $this->assertSame('example.json', $deleted->event->filename);
-        $this->assertSame('file-extract', $deleted->event->purpose);
-    }
-
-    public function test_it_creates_agent_loop_started_event(): void
-    {
-        $event = ExecutorEvent::fromArray([
-            'kind' => 'agent_loop_started',
-            'agent_name' => 'writer',
-            'data' => [
-                'iteration_count' => 2,
-                'iterations' => [
-                    [ 'iteration_index' => 0, 'bindings' => [ 'item' => 'a' ] ],
-                    [ 'iteration_index' => 1, 'bindings' => [ 'item' => 'b' ] ],
-                ],
-            ],
-        ]);
-
-        $this->assertSame(ExecutorEventKind::AgentLoopStarted, $event->kind);
-        $this->assertSame('writer', $event->agentName);
-        $this->assertInstanceOf(AgentLoopStartedEvent::class, $event->event);
-        $this->assertSame(2, $event->event->iterationCount);
-        $this->assertSame('a', $event->event->iterations[ 0 ][ 'bindings' ][ 'item' ]);
-    }
-
-    public function test_it_creates_agent_loop_completed_event(): void
-    {
-        $event = ExecutorEvent::fromArray([
-            'kind' => 'agent_loop_completed',
-            'agent_name' => 'writer',
-            'data' => [
-                'output' => [ [ 'value' => 'a' ], [ 'value' => 'b' ] ],
-                'duration_ms' => 42,
-                'iteration_count' => 2,
-            ],
-        ]);
-
-        $this->assertSame(ExecutorEventKind::AgentLoopCompleted, $event->kind);
-        $this->assertSame('writer', $event->agentName);
-        $this->assertInstanceOf(AgentLoopCompletedEvent::class, $event->event);
-        $this->assertSame([ [ 'value' => 'a' ], [ 'value' => 'b' ] ], $event->event->output);
-        $this->assertSame(42, $event->event->durationMs);
-        $this->assertSame(2, $event->event->iterationCount);
-        $this->assertSame([ [ 'value' => 'a' ], [ 'value' => 'b' ] ], $event->output());
-    }
-
-    public function test_it_creates_agent_completed_event(): void
-    {
-        $event = ExecutorEvent::fromArray([
-            'kind' => 'agent_completed',
-            'agent_name' => 'analyzer',
-            'data' => [ 'output' => [ 'summary' => 'done' ], 'duration_ms' => 24, 'iteration_index' => 1, 'cache_hit' => true ],
-        ]);
-
-        $this->assertSame(ExecutorEventKind::AgentCompleted, $event->kind);
-        $this->assertInstanceOf(AgentCompletedEvent::class, $event->event);
-        $this->assertSame([ 'summary' => 'done' ], $event->event->output);
-        $this->assertSame(24, $event->event->durationMs);
-        $this->assertSame(1, $event->event->iterationIndex);
-        $this->assertTrue($event->event->cacheHit);
-        $this->assertSame([ 'summary' => 'done' ], $event->output());
-    }
-
-    public function test_it_creates_tool_call_started_event(): void
-    {
-        $event = ExecutorEvent::fromArray([
-            'kind' => 'tool_call_started',
-            'agent_name' => 'analyzer',
-            'data' => [ 'tool_name' => 'fetch_data', 'arguments' => [ 'id' => 1 ] ],
-        ]);
-
-        $this->assertSame(ExecutorEventKind::ToolCallStarted, $event->kind);
-        $this->assertInstanceOf(ToolCallStartedEvent::class, $event->event);
-        $this->assertSame('fetch_data', $event->event->toolName);
-        $this->assertSame([ 'id' => 1 ], $event->event->arguments);
-    }
-
-    public function test_it_creates_tool_call_completed_event(): void
-    {
-        $event = ExecutorEvent::fromArray([
-            'kind' => 'tool_call_completed',
-            'agent_name' => 'analyzer',
-            'data' => [ 'tool_name' => 'fetch_data', 'result' => [ 'rows' => 5 ] ],
-        ]);
-
-        $this->assertSame(ExecutorEventKind::ToolCallCompleted, $event->kind);
-        $this->assertInstanceOf(ToolCallCompletedEvent::class, $event->event);
-        $this->assertSame('fetch_data', $event->event->toolName);
-        $this->assertSame([ 'rows' => 5 ], $event->event->result);
-    }
-
-    public function test_it_creates_tool_call_failed_event(): void
-    {
-        $event = ExecutorEvent::fromArray([
-            'kind' => 'tool_call_failed',
-            'agent_name' => 'analyzer',
-            'data' => [ 'tool_name' => 'fetch_data', 'error' => 'timeout' ],
-        ]);
-
-        $this->assertSame(ExecutorEventKind::ToolCallFailed, $event->kind);
-        $this->assertInstanceOf(ToolCallFailedEvent::class, $event->event);
-        $this->assertSame('fetch_data', $event->event->toolName);
-        $this->assertSame('timeout', $event->event->error);
-    }
-
-    public function test_it_creates_mcp_tool_schema_fetch_started_event(): void
-    {
-        $event = ExecutorEvent::fromArray([
-            'kind' => 'mcp_tool_schema_fetch_started',
-            'data' => [ 'server_name' => 'filesystem' ],
-        ]);
-
-        $this->assertSame(ExecutorEventKind::McpToolSchemaFetchStarted, $event->kind);
-        $this->assertInstanceOf(McpToolSchemaFetchStartedEvent::class, $event->event);
-        $this->assertSame('filesystem', $event->event->serverName);
-        $this->assertSame([
-            'kind' => 'mcp_tool_schema_fetch_started',
-            'data' => [ 'server_name' => 'filesystem' ],
-        ], $event->toArray());
-    }
-
-    public function test_it_creates_mcp_tool_schema_fetch_completed_event(): void
-    {
-        $event = ExecutorEvent::fromArray([
-            'kind' => 'mcp_tool_schema_fetch_completed',
-            'data' => [ 'server_name' => 'filesystem', 'tool_count' => 3, 'duration_ms' => 42 ],
-        ]);
-
-        $this->assertSame(ExecutorEventKind::McpToolSchemaFetchCompleted, $event->kind);
-        $this->assertInstanceOf(McpToolSchemaFetchCompletedEvent::class, $event->event);
-        $this->assertSame('filesystem', $event->event->serverName);
-        $this->assertSame(3, $event->event->toolCount);
-        $this->assertSame(42, $event->event->durationMs);
-    }
-
-    public function test_it_creates_mcp_tool_schema_fetch_failed_event(): void
-    {
-        $event = ExecutorEvent::fromArray([
-            'kind' => 'mcp_tool_schema_fetch_failed',
-            'data' => [ 'server_name' => 'filesystem', 'error' => [ 'message' => 'timeout' ], 'duration_ms' => 42 ],
-        ]);
-
-        $this->assertSame(ExecutorEventKind::McpToolSchemaFetchFailed, $event->kind);
-        $this->assertInstanceOf(McpToolSchemaFetchFailedEvent::class, $event->event);
-        $this->assertSame('filesystem', $event->event->serverName);
-        $this->assertSame([ 'message' => 'timeout' ], $event->event->error);
-        $this->assertSame(42, $event->event->durationMs);
-    }
-
-    public function test_it_creates_mcp_tool_validation_started_event(): void
-    {
-        $event = ExecutorEvent::fromArray([
-            'kind' => 'mcp_tool_validation_started',
-            'agent_name' => 'analyzer',
-            'data' => [
+            'writer',
+        ) ];
+        yield 'agent loop completed with zero duration' => [ self::payload(
+            ExecutorEventKind::AgentLoopCompleted,
+            [ 'result_kind' => 'array', 'item_count' => 1, 'duration_ms' => 0, 'iteration_count' => 1 ],
+            'writer',
+        ) ];
+        yield 'agent loop failed' => [ self::payload(
+            ExecutorEventKind::AgentLoopFailed,
+            [ 'duration_ms' => 5, 'iteration_index' => 0 ],
+            'writer',
+            'Loop failed',
+        ) ];
+        yield 'agent loop cancelled' => [ self::payload(
+            ExecutorEventKind::AgentLoopCancelled,
+            [ 'duration_ms' => 5, 'iteration_index' => 0 ],
+            'writer',
+            'Loop cancelled',
+        ) ];
+        yield 'context compaction started' => [ self::payload(
+            ExecutorEventKind::ContextCompactionStarted,
+            [ 'model' => 'fast', 'source_agent_name' => 'researcher' ],
+            'writer',
+        ) ];
+        yield 'context compaction completed with zero duration' => [ self::payload(
+            ExecutorEventKind::ContextCompactionCompleted,
+            [ 'result_kind' => 'string', 'duration_ms' => 0 ],
+            'writer',
+        ) ];
+        yield 'context compaction failed with zero duration' => [ self::payload(
+            ExecutorEventKind::ContextCompactionFailed,
+            [ 'duration_ms' => 0 ],
+            'writer',
+            'Compaction failed',
+        ) ];
+        yield 'agent file created with zero bytes' => [ self::payload(
+            ExecutorEventKind::AgentFileCreated,
+            [ 'filename' => 'report.txt', 'purpose' => 'analysis', 'bytes' => 0 ],
+            'writer',
+        ) ];
+        yield 'agent file deleted' => [ self::payload(
+            ExecutorEventKind::AgentFileDeleted,
+            [ 'filename' => 'report.txt', 'purpose' => 'analysis' ],
+            'writer',
+        ) ];
+        yield 'agent started with empty tools and zero iteration' => [ self::payload(
+            ExecutorEventKind::AgentStarted,
+            [ 'model' => 'fast', 'tools' => [], 'iteration_index' => 0 ],
+            'writer',
+        ) ];
+        yield 'agent completed with zero and false fields' => [ self::payload(
+            ExecutorEventKind::AgentCompleted,
+            [ 'result_kind' => 'null', 'duration_ms' => 0, 'cache_hit' => false, 'iteration_index' => 0 ],
+            'writer',
+        ) ];
+        yield 'agent failed' => [ self::payload(
+            ExecutorEventKind::AgentFailed,
+            [ 'duration_ms' => 5, 'iteration_index' => 0 ],
+            'writer',
+            'Agent failed',
+        ) ];
+        yield 'agent cancelled' => [ self::payload(
+            ExecutorEventKind::AgentCancelled,
+            [ 'duration_ms' => 5, 'iteration_index' => 0 ],
+            'writer',
+            'Agent cancelled',
+        ) ];
+        yield 'tool call started with no arguments' => [ self::payload(
+            ExecutorEventKind::ToolCallStarted,
+            [ 'tool_name' => 'search', 'argument_names' => [] ],
+            'writer',
+        ) ];
+        yield 'tool call failed with zero duration' => [ self::payload(
+            ExecutorEventKind::ToolCallFailed,
+            [ 'tool_name' => 'search', 'duration_ms' => 0 ],
+            'writer',
+        ) ];
+        yield 'tool call completed with zero duration' => [ self::payload(
+            ExecutorEventKind::ToolCallCompleted,
+            [ 'tool_name' => 'search', 'result_kind' => 'null', 'duration_ms' => 0 ],
+            'writer',
+        ) ];
+        yield 'MCP schema fetch started' => [ self::payload(
+            ExecutorEventKind::McpToolSchemaFetchStarted,
+            [ 'server_name' => 'filesystem' ],
+        ) ];
+        yield 'MCP schema fetch failed' => [ self::payload(
+            ExecutorEventKind::McpToolSchemaFetchFailed,
+            [ 'server_name' => 'filesystem', 'duration_ms' => 0 ],
+        ) ];
+        yield 'MCP schema fetch completed' => [ self::payload(
+            ExecutorEventKind::McpToolSchemaFetchCompleted,
+            [ 'server_name' => 'filesystem', 'tool_count' => 0, 'duration_ms' => 0 ],
+        ) ];
+        yield 'MCP validation started with argument names' => [ self::payload(
+            ExecutorEventKind::McpToolValidationStarted,
+            [
                 'tool_name' => 'search',
-                'arguments' => [ 'query' => 'superwire' ],
-                'input_schema' => [ 'type' => 'object' ],
+                'argument_names' => [ 'query' ],
             ],
-        ]);
-
-        $this->assertSame(ExecutorEventKind::McpToolValidationStarted, $event->kind);
-        $this->assertSame('analyzer', $event->agentName);
-        $this->assertInstanceOf(McpToolValidationStartedEvent::class, $event->event);
-        $this->assertSame('search', $event->event->toolName);
-        $this->assertSame([ 'query' => 'superwire' ], $event->event->arguments);
-        $this->assertSame([ 'type' => 'object' ], $event->event->inputSchema);
-    }
-
-    public function test_it_creates_mcp_tool_validation_started_event_from_params_alias(): void
-    {
-        $event = ExecutorEvent::fromArray([
-            'kind' => 'mcp_tool_validation_started',
-            'data' => [ 'tool_name' => 'search', 'params' => [ 'query' => 'superwire' ] ],
-        ]);
-
-        $this->assertSame([ 'query' => 'superwire' ], $event->event->arguments);
-    }
-
-    public function test_it_creates_mcp_tool_validation_completed_event(): void
-    {
-        $event = ExecutorEvent::fromArray([
-            'kind' => 'mcp_tool_validation_completed',
-            'agent_name' => 'analyzer',
-            'data' => [ 'tool_name' => 'search', 'duration_ms' => 12 ],
-        ]);
-
-        $this->assertSame(ExecutorEventKind::McpToolValidationCompleted, $event->kind);
-        $this->assertSame('analyzer', $event->agentName);
-        $this->assertInstanceOf(McpToolValidationCompletedEvent::class, $event->event);
-        $this->assertSame('search', $event->event->toolName);
-        $this->assertSame(12, $event->event->durationMs);
-    }
-
-    public function test_it_creates_mcp_tool_validation_failed_event(): void
-    {
-        $event = ExecutorEvent::fromArray([
-            'kind' => 'mcp_tool_validation_failed',
-            'agent_name' => 'analyzer',
-            'data' => [ 'tool_name' => 'search', 'error' => 'invalid arguments', 'duration_ms' => 12 ],
-        ]);
-
-        $this->assertSame(ExecutorEventKind::McpToolValidationFailed, $event->kind);
-        $this->assertSame('analyzer', $event->agentName);
-        $this->assertInstanceOf(McpToolValidationFailedEvent::class, $event->event);
-        $this->assertSame('search', $event->event->toolName);
-        $this->assertSame('invalid arguments', $event->event->error);
-        $this->assertSame(12, $event->event->durationMs);
-    }
-
-    public function test_it_creates_mcp_call_started_event(): void
-    {
-        $event = ExecutorEvent::fromArray([
-            'kind' => 'mcp_call_started',
-            'data' => [
-                'operation' => 'call',
-                'target_name' => 'video_recording_answers',
-                'server_name' => 'local',
-                'item_name' => 'fetch_qualitative_question_answers',
-                'params' => [ 'task_types' => [ 'video_recording' ] ],
-                'input_schema' => [ 'type' => 'object' ],
+            'writer',
+        ) ];
+        yield 'MCP validation failed' => [ self::payload(
+            ExecutorEventKind::McpToolValidationFailed,
+            [ 'tool_name' => 'search', 'duration_ms' => 0 ],
+            'writer',
+        ) ];
+        yield 'MCP validation completed' => [ self::payload(
+            ExecutorEventKind::McpToolValidationCompleted,
+            [ 'tool_name' => 'search', 'duration_ms' => 0 ],
+            'writer',
+        ) ];
+        yield 'MCP call started without arguments' => [ self::payload(ExecutorEventKind::McpCallStarted, [
+            'operation' => 'read',
+            'target_name' => 'readme',
+            'server_name' => 'filesystem',
+            'item_name' => 'README.md',
+            'argument_names' => [],
+        ]) ];
+        yield 'MCP call failed with argument names' => [ self::payload(ExecutorEventKind::McpCallFailed, [
+            'operation' => 'read',
+            'target_name' => 'readme',
+            'server_name' => 'filesystem',
+            'item_name' => 'README.md',
+            'argument_names' => [ 'path' ],
+            'duration_ms' => 0,
+        ]) ];
+        yield 'MCP call completed with result metadata' => [ self::payload(ExecutorEventKind::McpCallCompleted, [
+            'operation' => 'read',
+            'target_name' => 'readme',
+            'server_name' => 'filesystem',
+            'item_name' => 'README.md',
+            'argument_names' => [ 'path' ],
+            'result_kind' => 'object',
+            'item_count' => 1,
+            'duration_ms' => 0,
+        ]) ];
+        yield 'provider attempt started' => [ self::payload(
+            ExecutorEventKind::ProviderAttemptStarted,
+            [ 'provider_name' => 'openai', 'model_name' => 'gpt-test', 'attempt' => 1, 'total_attempts' => 2 ],
+            'writer',
+        ) ];
+        yield 'provider attempt completed' => [ self::payload(
+            ExecutorEventKind::ProviderAttemptCompleted,
+            [
+                'provider_name' => 'openai',
+                'model_name' => 'gpt-test',
+                'attempt' => 1,
+                'total_attempts' => 2,
+                'duration_ms' => 7,
             ],
-        ]);
-
-        $this->assertSame(ExecutorEventKind::McpCallStarted, $event->kind);
-        $this->assertInstanceOf(McpCallStartedEvent::class, $event->event);
-        $this->assertSame('call', $event->event->operation);
-        $this->assertSame('video_recording_answers', $event->event->targetName);
-        $this->assertSame('local', $event->event->serverName);
-        $this->assertSame('fetch_qualitative_question_answers', $event->event->itemName);
-        $this->assertSame([ 'task_types' => [ 'video_recording' ] ], $event->event->arguments);
-        $this->assertSame([ 'type' => 'object' ], $event->event->inputSchema);
+            'writer',
+        ) ];
+        yield 'provider attempt failed' => [ self::payload(
+            ExecutorEventKind::ProviderAttemptFailed,
+            [ 'provider_name' => 'openai', 'model_name' => 'gpt-test', 'attempt' => 1, 'total_attempts' => 2 ],
+            'writer',
+            'Provider failed',
+        ) ];
+        yield 'cache degraded' => [ self::payload(
+            ExecutorEventKind::CacheDegraded,
+            agentName: 'writer',
+            message: 'Cache unavailable',
+        ) ];
+        yield 'stream gap' => [ self::payload(
+            ExecutorEventKind::StreamGap,
+            message: 'Stream history gap',
+        ) ];
+        yield 'workflow completed with zero duration' => [ self::payload(
+            ExecutorEventKind::WorkflowCompleted,
+            [ 'output' => null, 'duration_ms' => 0 ],
+        ) ];
+        yield 'workflow failed with zero duration' => [ self::payload(
+            ExecutorEventKind::WorkflowFailed,
+            [ 'duration_ms' => 0 ],
+            message: 'Execution failed',
+        ) ];
+        yield 'workflow cancelled' => [ self::payload(
+            ExecutorEventKind::WorkflowCancelled,
+            [ 'duration_ms' => 0 ],
+            message: 'Workflow cancelled',
+        ) ];
+        yield 'workflow cancelled without optional data' => [ self::payload(
+            ExecutorEventKind::WorkflowCancelled,
+            message: 'Workflow cancelled',
+        ) ];
+        yield 'workflow started with explicitly present empty data' => [ [
+            'kind' => ExecutorEventKind::WorkflowStarted->value,
+            'timestamp_ms' => self::TIMESTAMP_MS,
+            'data' => [],
+        ] ];
+        yield 'context compaction started without optional source agent' => [ self::payload(
+            ExecutorEventKind::ContextCompactionStarted,
+            [ 'model' => 'fast' ],
+            'writer',
+        ) ];
+        yield 'agent file created without optional bytes' => [ self::payload(
+            ExecutorEventKind::AgentFileCreated,
+            [ 'filename' => 'report.txt', 'purpose' => 'analysis' ],
+            'writer',
+        ) ];
+        yield 'agent started without optional iteration' => [ self::payload(
+            ExecutorEventKind::AgentStarted,
+            [ 'model' => 'fast', 'tools' => [] ],
+            'writer',
+        ) ];
+        yield 'workflow failed without optional data' => [ self::payload(
+            ExecutorEventKind::WorkflowFailed,
+            message: 'Execution failed',
+        ) ];
+        yield 'MCP call started with empty argument names' => [ self::payload(ExecutorEventKind::McpCallStarted, [
+            'operation' => 'read',
+            'target_name' => 'readme',
+            'server_name' => 'filesystem',
+            'item_name' => 'README.md',
+            'argument_names' => [],
+        ]) ];
     }
 
-    public function test_it_creates_mcp_call_completed_event(): void
+    public function test_it_round_trips_typed_diagnostics_with_provider_context_and_cause(): void
     {
-        $event = ExecutorEvent::fromArray([
-            'kind' => 'mcp_call_completed',
-            'data' => [
-                'operation' => 'call',
-                'target_name' => 'data',
-                'server_name' => 'local',
-                'item_name' => 'fetch_data',
-                'arguments' => [ 'id' => 1 ],
-                'result' => [ 'items' => [] ],
-                'raw_result' => [ 'content' => [] ],
-                'duration_ms' => 12,
+        $payload = self::payload(
+            ExecutorEventKind::WorkflowFailed,
+            [ 'duration_ms' => 42 ],
+            message: 'Provider retries exhausted',
+        );
+        $payload[ 'diagnostic' ] = [
+            'code' => 'provider_retries_exhausted',
+            'stage' => 'model',
+            'severity' => 'error',
+            'retryability' => 'safe',
+            'message' => 'Provider retries exhausted',
+            'subject' => [
+                'type' => 'provider',
+                'agent_name' => 'writer',
+                'provider_name' => 'openai',
+                'model_name' => 'gpt-test',
+                'attempt' => 3,
+                'http_status' => 503,
             ],
-        ]);
-
-        $this->assertSame(ExecutorEventKind::McpCallCompleted, $event->kind);
-        $this->assertInstanceOf(McpCallCompletedEvent::class, $event->event);
-        $this->assertSame([ 'items' => [] ], $event->event->result);
-        $this->assertSame('fetch_data', $event->event->itemName);
-        $this->assertSame([ 'id' => 1 ], $event->event->arguments);
-        $this->assertSame([ 'content' => [] ], $event->event->rawResult);
-        $this->assertSame(12, $event->event->durationMs);
-    }
-
-    public function test_it_creates_mcp_call_failed_event(): void
-    {
-        $event = ExecutorEvent::fromArray([
-            'kind' => 'mcp_call_failed',
-            'data' => [
-                'operation' => 'call',
-                'target_name' => 'data',
-                'server_name' => 'local',
-                'item_name' => 'fetch_data',
-                'params' => [ 'id' => 1 ],
-                'error' => 'not found',
-                'duration_ms' => 12,
+            'retry_after_ms' => 250,
+            'cause' => [
+                'code' => 'model_provider_failed',
+                'stage' => 'model',
+                'severity' => 'error',
+                'retryability' => 'safe',
+                'message' => 'HTTP 503',
+                'subject' => [
+                    'type' => 'provider',
+                    'agent_name' => 'writer',
+                    'provider_name' => 'openai',
+                    'model_name' => 'gpt-test',
+                    'attempt' => 3,
+                    'http_status' => 503,
+                ],
             ],
-        ]);
+        ];
 
-        $this->assertSame(ExecutorEventKind::McpCallFailed, $event->kind);
-        $this->assertInstanceOf(McpCallFailedEvent::class, $event->event);
-        $this->assertSame('not found', $event->event->error);
-        $this->assertSame('fetch_data', $event->event->itemName);
-        $this->assertSame([ 'id' => 1 ], $event->event->arguments);
-        $this->assertSame(12, $event->event->durationMs);
+        $event = ExecutorEvent::fromArray($payload);
+
+        $this->assertSame(ExecutorDiagnosticCode::ProviderRetriesExhausted, $event->diagnostic?->code);
+        $this->assertSame(DiagnosticRetryability::Safe, $event->diagnostic?->retryability);
+        $this->assertSame(503, $event->diagnostic?->subject->httpStatus);
+        $this->assertSame(ExecutorDiagnosticCode::ModelProviderFailed, $event->diagnostic?->cause?->code);
+        $this->assertSame(
+            self::normalizeJsonValue($payload),
+            self::normalizeJsonValue($event->toArray()),
+        );
     }
 
-    public function test_it_creates_workflow_completed_event(): void
+    #[DataProvider('diagnosticSubjectProvider')]
+    public function test_it_round_trips_every_diagnostic_subject_variant(array $subject): void
     {
-        $event = ExecutorEvent::fromArray([
-            'kind' => 'workflow_completed',
-            'data' => [ 'output' => [ 'summary' => 'All done' ] ],
-        ]);
+        $diagnosticPayload = [
+            'code' => 'internal_error',
+            'stage' => 'internal',
+            'severity' => 'error',
+            'retryability' => 'unknown',
+            'message' => 'Executor failed',
+            'subject' => $subject,
+        ];
 
-        $this->assertSame(ExecutorEventKind::WorkflowCompleted, $event->kind);
-        $this->assertInstanceOf(WorkflowCompletedEvent::class, $event->event);
-        $this->assertTrue($event->isTerminal());
-        $this->assertSame([ 'summary' => 'All done' ], $event->output());
+        $this->assertSame(
+            $diagnosticPayload,
+            ExecutorDiagnostic::fromArray($diagnosticPayload)->toArray(),
+        );
     }
 
-    public function test_it_creates_workflow_failed_event(): void
+    public static function diagnosticSubjectProvider(): iterable
     {
-        $event = ExecutorEvent::fromArray([
+        yield 'workflow' => [ [ 'type' => 'workflow' ] ];
+        yield 'agent' => [ [ 'type' => 'agent', 'agent_name' => 'writer', 'iteration_index' => 0 ] ];
+        yield 'provider' => [ [
+            'type' => 'provider',
+            'agent_name' => 'writer',
+            'provider_name' => 'openai',
+            'model_name' => 'gpt-test',
+            'attempt' => 1,
+            'http_status' => 503,
+        ] ];
+        yield 'tool' => [ [ 'type' => 'tool', 'agent_name' => 'writer', 'tool_name' => 'search' ] ];
+        yield 'MCP' => [ [
+            'type' => 'mcp',
+            'agent_name' => 'writer',
+            'server_name' => 'filesystem',
+            'target_name' => 'readme',
+        ] ];
+        yield 'cache' => [ [ 'type' => 'cache', 'operation' => 'read' ] ];
+        yield 'stream' => [ [
+            'type' => 'stream',
+            'requested_after' => 0,
+            'oldest_available' => 1,
+        ] ];
+    }
+
+    public function test_it_keeps_all_diagnostic_enums_synchronized(): void
+    {
+        $this->assertSame([
+            'invalid_workflow',
+            'invalid_input',
+            'invalid_secrets',
+            'invalid_output',
+            'invalid_configuration',
+            'model_provider_failed',
+            'model_rejected',
+            'provider_rate_limited',
+            'provider_retries_exhausted',
+            'tool_failed',
+            'mcp_failed',
+            'cache_unavailable',
+            'stream_gap',
+            'stream_expired',
+            'stream_capacity_exceeded',
+            'unknown_run',
+            'cancellation_conflict',
+            'event_too_large',
+            'cancelled',
+            'internal_panic',
+            'internal_error',
+        ], array_column(ExecutorDiagnosticCode::cases(), 'value'));
+        $this->assertSame([
+            'planning',
+            'input',
+            'secrets',
+            'agent',
+            'model',
+            'tool',
+            'mcp',
+            'cache',
+            'output',
+            'stream',
+            'cancellation',
+            'internal',
+        ], array_column(ExecutorStage::cases(), 'value'));
+        $this->assertSame([ 'warning', 'error' ], array_column(DiagnosticSeverity::cases(), 'value'));
+        $this->assertSame([ 'never', 'safe', 'after_delay', 'unknown' ], array_column(DiagnosticRetryability::cases(), 'value'));
+        $this->assertSame([
+            'workflow',
+            'agent',
+            'provider',
+            'tool',
+            'mcp',
+            'cache',
+            'stream',
+            'event',
+        ], array_column(ExecutorDiagnosticSubjectKind::cases(), 'value'));
+        $this->assertSame([ 'connect', 'read', 'write', 'purge' ], array_column(CacheOperation::cases(), 'value'));
+        $this->assertSame([ 'prompt', 'resource' ], array_column(McpImportKind::cases(), 'value'));
+        $this->assertSame([ 'call', 'read', 'render' ], array_column(McpOperation::cases(), 'value'));
+        $this->assertSame(
+            [ 'null', 'boolean', 'number', 'string', 'array', 'object' ],
+            array_column(EventValueKind::cases(), 'value'),
+        );
+    }
+
+    public function test_it_parses_event_too_large_byte_counts_without_output_payloads(): void
+    {
+        $secretSentinel = 'superwire-secret-sentinel';
+
+        $message = 'serialized public executor event requires 245761 bytes, exceeding the maximum of 245760 bytes';
+        $payload = [
             'kind' => 'workflow_failed',
-            'message' => 'Model unavailable',
-        ]);
+            'timestamp_ms' => self::TIMESTAMP_MS,
+            'message' => $message,
+            'diagnostic' => [
+                'code' => 'event_too_large',
+                'stage' => 'output',
+                'severity' => 'error',
+                'retryability' => 'never',
+                'message' => $message,
+                'subject' => [
+                    'type' => 'event',
+                    'actual_bytes' => 245_761,
+                    'maximum_bytes' => ExecutorRuntimeLimits::SERVER_MAXIMUM_SERIALIZED_PUBLIC_EVENT_BYTES,
+                ],
+            ],
+        ];
+        $event = ExecutorEvent::fromArray($payload, eventIdentifier: 19);
+        $serializedEvent = json_encode($event->toArray(), JSON_THROW_ON_ERROR);
 
-        $this->assertSame(ExecutorEventKind::WorkflowFailed, $event->kind);
-        $this->assertInstanceOf(WorkflowFailedEvent::class, $event->event);
-        $this->assertTrue($event->isTerminal());
-        $this->assertSame('Model unavailable', $event->event->message);
+        $this->assertSame(ExecutorDiagnosticCode::EventTooLarge, $event->diagnostic?->code);
+        $this->assertSame(245_761, $event->diagnostic?->subject->actualBytes);
+        $this->assertSame(ExecutorRuntimeLimits::SERVER_MAXIMUM_SERIALIZED_PUBLIC_EVENT_BYTES, $event->diagnostic?->subject->maximumBytes);
+        $this->assertArrayNotHasKey('data', $event->toArray());
+        $this->assertStringNotContainsString($secretSentinel, $serializedEvent);
     }
 
-    public function test_output_returns_null_for_non_output_events(): void
+    public function test_it_rejects_unknown_future_event_kinds_with_protocol_context(): void
     {
-        $event = ExecutorEvent::fromArray([ 'kind' => 'workflow_started' ]);
-
-        $this->assertNull($event->output());
+        try {
+            ExecutorEvent::fromArray([
+                'kind' => 'future_event',
+                'timestamp_ms' => self::TIMESTAMP_MS,
+            ], eventIdentifier: 17);
+            $this->fail('unknown executor event kind should throw');
+        } catch (ExecutorProtocolException $exception) {
+            $this->assertSame('future_event', $exception->eventKind);
+            $this->assertSame(17, $exception->eventIdentifier);
+        }
     }
 
-    public function test_it_serializes_to_array(): void
+    #[DataProvider('malformedEnvelopeProvider')]
+    public function test_it_rejects_envelopes_that_violate_event_contracts(array $payload, string $expectedMessage): void
     {
-        $event = ExecutorEvent::fromArray([
-            'kind' => 'agent_started',
-            'agent_name' => 'analyzer',
-            'data' => [ 'model' => 'gpt-4', 'tools' => [] ],
-        ]);
+        $this->expectException(ExecutorProtocolException::class);
+        $this->expectExceptionMessage($expectedMessage);
 
-        $array = $event->toArray();
-
-        $this->assertSame('agent_started', $array[ 'kind' ]);
-        $this->assertSame('analyzer', $array[ 'agent_name' ]);
-        $this->assertSame([ 'model' => 'gpt-4', 'tools' => [] ], $array[ 'data' ]);
+        ExecutorEvent::fromArray($payload);
     }
 
-    public function test_workflow_failed_serializes_message(): void
+    public static function malformedEnvelopeProvider(): iterable
     {
-        $event = ExecutorEvent::fromArray([
-            'kind' => 'workflow_failed',
-            'message' => 'Something broke',
+        $missingAgentNamePayload = self::payload(
+            ExecutorEventKind::AgentStarted,
+            [ 'model' => 'fast', 'tools' => [] ],
+            agentName: 'writer',
+        );
+        unset($missingAgentNamePayload[ 'agent_name' ]);
+
+        yield 'missing required agent name' => [ $missingAgentNamePayload, 'agent_name' ];
+        yield 'message on successful event' => [
+            [
+                'kind' => ExecutorEventKind::WorkflowStarted->value,
+                'timestamp_ms' => self::TIMESTAMP_MS,
+                'message' => 'unexpected',
+            ],
+            'failure fields',
+        ];
+        $mismatchedMessagePayload = self::payload(ExecutorEventKind::WorkflowFailed, message: 'Execution failed');
+        $mismatchedMessagePayload[ 'message' ] = 'Different message';
+
+        yield 'failure message does not match diagnostic' => [ $mismatchedMessagePayload, 'must equal' ];
+    }
+
+    #[DataProvider('outputEventProvider')]
+    public function test_it_exposes_only_final_workflow_output(array $payload, mixed $expectedOutput): void
+    {
+        $this->assertSame($expectedOutput, ExecutorEvent::fromArray($payload)->output());
+    }
+
+    public static function outputEventProvider(): iterable
+    {
+        yield 'agent loop metadata' => [
+            self::payload(
+                ExecutorEventKind::AgentLoopCompleted,
+                [ 'result_kind' => 'array', 'item_count' => 1, 'duration_ms' => 1, 'iteration_count' => 1 ],
+                'writer',
+            ),
+            null,
+        ];
+        yield 'agent metadata' => [
+            self::payload(
+                ExecutorEventKind::AgentCompleted,
+                [ 'result_kind' => 'object', 'item_count' => 1, 'duration_ms' => 1, 'cache_hit' => false ],
+                'writer',
+            ),
+            null,
+        ];
+        yield 'workflow' => [
+            self::payload(
+                ExecutorEventKind::WorkflowCompleted,
+                [ 'output' => [ 'value' => 'workflow' ], 'duration_ms' => 1 ],
+            ),
+            [ 'value' => 'workflow' ],
+        ];
+        yield 'non-output event' => [ self::payload(ExecutorEventKind::WorkflowStarted), null ];
+    }
+
+    public function test_it_requires_a_non_negative_integer_timestamp(): void
+    {
+        $this->expectException(UnexpectedValueException::class);
+        $this->expectExceptionMessage('timestamp_ms');
+
+        ExecutorEvent::fromArray([ 'kind' => ExecutorEventKind::WorkflowStarted->value ]);
+    }
+
+    public function test_it_requires_all_canonical_event_data_fields_even_when_values_can_be_null(): void
+    {
+        $this->expectException(UnexpectedValueException::class);
+        $this->expectExceptionMessage('output');
+
+        ExecutorEvent::fromArray(self::payload(
+            ExecutorEventKind::WorkflowCompleted,
+            [ 'duration_ms' => 0 ],
+        ));
+    }
+
+    public function test_it_requires_failure_messages_at_the_envelope_level(): void
+    {
+        $this->expectException(UnexpectedValueException::class);
+        $this->expectExceptionMessage('message');
+
+        ExecutorEvent::fromArray([
+            'kind' => ExecutorEventKind::WorkflowFailed->value,
+            'timestamp_ms' => self::TIMESTAMP_MS,
         ]);
+    }
 
-        $array = $event->toArray();
+    public function test_terminal_state_comes_from_the_event_kind(): void
+    {
+        $completedEvent = ExecutorEvent::fromArray(self::payload(
+            ExecutorEventKind::WorkflowCompleted,
+            [ 'output' => null, 'duration_ms' => 0 ],
+        ));
+        $cancelledEvent = ExecutorEvent::fromArray(self::payload(
+            ExecutorEventKind::WorkflowCancelled,
+            [ 'duration_ms' => 0 ],
+            message: 'Workflow cancelled',
+        ));
+        $startedEvent = ExecutorEvent::fromArray(self::payload(ExecutorEventKind::WorkflowStarted));
 
-        $this->assertSame('workflow_failed', $array[ 'kind' ]);
-        $this->assertSame('Something broke', $array[ 'message' ]);
+        $this->assertTrue($completedEvent->isTerminal());
+        $this->assertTrue($cancelledEvent->isTerminal());
+        $this->assertFalse($startedEvent->isTerminal());
+    }
+
+    private static function payload(
+        ExecutorEventKind $kind,
+        ?array $data = null,
+        ?string $agentName = null,
+        ?string $message = null,
+    ): array
+    {
+        if ($kind->requiresFailureEnvelope()) {
+            $message ??= $kind->value;
+        }
+
+        $payload = [
+            'kind' => $kind->value,
+            'timestamp_ms' => self::TIMESTAMP_MS,
+        ];
+
+        if ($agentName !== null) {
+            $payload[ 'agent_name' ] = $agentName;
+        }
+
+        if ($message !== null) {
+            $payload[ 'message' ] = $message;
+        }
+
+        if ($kind->requiresFailureEnvelope()) {
+            $payload[ 'diagnostic' ] = self::diagnostic($kind, $agentName, $message);
+        }
+
+        if ($data !== null) {
+            $payload[ 'data' ] = $data;
+        }
+
+        return $payload;
+    }
+
+    private static function diagnostic(ExecutorEventKind $kind, ?string $agentName, string $message): array
+    {
+        $diagnostic = match ($kind) {
+            ExecutorEventKind::AgentLoopFailed,
+            ExecutorEventKind::AgentFailed => [ 'internal_error', 'agent', [ 'type' => 'agent', 'agent_name' => $agentName ] ],
+            ExecutorEventKind::AgentLoopCancelled,
+            ExecutorEventKind::AgentCancelled => [ 'cancelled', 'cancellation', [ 'type' => 'agent', 'agent_name' => $agentName ] ],
+            ExecutorEventKind::ContextCompactionFailed,
+            ExecutorEventKind::WorkflowFailed => [ 'internal_error', 'internal', [ 'type' => 'workflow' ] ],
+            ExecutorEventKind::ToolCallFailed,
+            ExecutorEventKind::McpToolValidationFailed => [
+                'tool_failed',
+                'tool',
+                [ 'type' => 'tool', 'agent_name' => $agentName, 'tool_name' => 'search' ],
+            ],
+            ExecutorEventKind::McpToolSchemaFetchFailed,
+            ExecutorEventKind::McpCallFailed => [ 'mcp_failed', 'mcp', [ 'type' => 'mcp' ] ],
+            ExecutorEventKind::ProviderAttemptFailed => [
+                'model_provider_failed',
+                'model',
+                [ 'type' => 'provider', 'agent_name' => $agentName ],
+            ],
+            ExecutorEventKind::CacheDegraded => [ 'cache_unavailable', 'cache', [ 'type' => 'cache', 'operation' => 'read' ] ],
+            ExecutorEventKind::StreamGap => [ 'stream_gap', 'stream', [ 'type' => 'stream' ] ],
+            ExecutorEventKind::WorkflowCancelled => [ 'cancelled', 'cancellation', [ 'type' => 'workflow' ] ],
+            default => throw new \LogicException(sprintf('Unexpected failure event kind `%s`.', $kind->value)),
+        };
+
+        return [
+            'code' => $diagnostic[ 0 ],
+            'stage' => $diagnostic[ 1 ],
+            'severity' => $kind === ExecutorEventKind::CacheDegraded ? 'warning' : 'error',
+            'retryability' => 'never',
+            'message' => $message,
+            'subject' => $diagnostic[ 2 ],
+        ];
+    }
+
+    private static function normalizeJsonValue(mixed $value): mixed
+    {
+        if (!is_array($value)) {
+            return $value;
+        }
+
+        $normalizedValue = array_map(self::normalizeJsonValue(...), $value);
+
+        if (!array_is_list($normalizedValue)) {
+            ksort($normalizedValue);
+        }
+
+        return $normalizedValue;
     }
 }

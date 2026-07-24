@@ -8,19 +8,27 @@ final readonly class WorkflowFailedEvent
 {
     public function __construct(
         public string $message,
+        public ?int $durationMs = null,
     )
     {
     }
 
-    public static function fromArray(string $message): self
+    public static function fromArray(string $message, array $data): self
     {
-        return new self(message: $message);
+        return new self(
+            message: $message,
+            durationMs: $data[ 'duration_ms' ] ?? null,
+        );
     }
 
     public function toArray(): array
     {
+        if ($this->durationMs === null) {
+            return [];
+        }
+
         return [
-            'message' => $this->message,
+            'duration_ms' => $this->durationMs,
         ];
     }
 }

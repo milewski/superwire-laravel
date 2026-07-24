@@ -19,7 +19,6 @@ abstract class TestCase extends OrchestraTestCase
 
     protected function getEnvironmentSetUp($app): void
     {
-        $app[ 'config' ]->set('superwire.executor.url', 'http://localhost:3000');
         $app[ 'config' ]->set('superwire.executor.timeout', 300);
     }
 

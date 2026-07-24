@@ -6,9 +6,12 @@ namespace Superwire\Laravel\Data\Events;
 
 final readonly class ToolCallStartedEvent
 {
+    /**
+     * @param list<string> $argumentNames
+     */
     public function __construct(
         public string $toolName,
-        public mixed $arguments,
+        public array $argumentNames,
     )
     {
     }
@@ -17,7 +20,7 @@ final readonly class ToolCallStartedEvent
     {
         return new self(
             toolName: $data[ 'tool_name' ],
-            arguments: $data[ 'arguments' ] ?? null,
+            argumentNames: $data[ 'argument_names' ],
         );
     }
 
@@ -25,7 +28,7 @@ final readonly class ToolCallStartedEvent
     {
         return [
             'tool_name' => $this->toolName,
-            'arguments' => $this->arguments,
+            'argument_names' => $this->argumentNames,
         ];
     }
 }

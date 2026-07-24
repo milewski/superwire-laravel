@@ -8,6 +8,7 @@ final readonly class WorkflowCompletedEvent
 {
     public function __construct(
         public mixed $output,
+        public int $durationMs,
     )
     {
     }
@@ -15,7 +16,8 @@ final readonly class WorkflowCompletedEvent
     public static function fromArray(array $data): self
     {
         return new self(
-            output: $data[ 'output' ] ?? null,
+            output: $data[ 'output' ],
+            durationMs: $data[ 'duration_ms' ],
         );
     }
 
@@ -23,6 +25,7 @@ final readonly class WorkflowCompletedEvent
     {
         return [
             'output' => $this->output,
+            'duration_ms' => $this->durationMs,
         ];
     }
 }

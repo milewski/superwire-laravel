@@ -8,7 +8,6 @@ final readonly class McpToolValidationFailedEvent
 {
     public function __construct(
         public string $toolName,
-        public mixed $error,
         public int $durationMs,
     )
     {
@@ -18,7 +17,6 @@ final readonly class McpToolValidationFailedEvent
     {
         return new self(
             toolName: $data[ 'tool_name' ],
-            error: $data[ 'error' ] ?? null,
             durationMs: $data[ 'duration_ms' ],
         );
     }
@@ -27,7 +25,6 @@ final readonly class McpToolValidationFailedEvent
     {
         return [
             'tool_name' => $this->toolName,
-            'error' => $this->error,
             'duration_ms' => $this->durationMs,
         ];
     }

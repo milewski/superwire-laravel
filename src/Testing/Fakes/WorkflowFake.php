@@ -12,12 +12,22 @@ use Superwire\Laravel\Data\Events\WorkflowCompletedEvent;
 use Superwire\Laravel\Data\Events\WorkflowStartedEvent;
 use Superwire\Laravel\Enums\ExecutorEventKind;
 use Superwire\Laravel\Runtime\ExecutorEvent;
+use Superwire\Laravel\Runtime\ExecutorRuntimeLimits;
+use Superwire\Laravel\Runtime\RetainedExecutorEventHistory;
+use Superwire\Laravel\Runtime\WorkflowExecutionException;
 use Superwire\Laravel\Runtime\WorkflowFormatResult;
 use Superwire\Laravel\Runtime\WorkflowResult;
+use Superwire\Laravel\Runtime\WorkflowResultContext;
+use Superwire\Laravel\Runtime\WorkflowTransportIdentity;
 use Superwire\Laravel\Runtime\WorkflowValidationResult;
 
 class WorkflowFake implements WorkflowExecutor
 {
+    private const int TIMESTAMP_MS = 1_750_000_000_000;
+    private const string RUN_IDENTIFIER = '018f1f34-2b2a-7b77-a053-41dbd544eeb6';
+
+    private readonly ExecutorRuntimeLimits $limits;
+
     /**
      * @var array<string, Closure>
      */
@@ -29,6 +39,11 @@ class WorkflowFake implements WorkflowExecutor
      * @var array<int, array{source: string, input: array, secrets: array, cache_key: ?string}>
      */
     private array $recorded = [];
+
+    public function __construct(?ExecutorRuntimeLimits $limits = null)
+    {
+        $this->limits = $limits ?? new ExecutorRuntimeLimits();
+    }
 
     /**
      * @param array<string, mixed>|Closure $output
@@ -60,11 +75,7 @@ class WorkflowFake implements WorkflowExecutor
 
         return new WorkflowResult(
             output: $this->resolveOutput($sourceBase64, $input, $secrets),
-            history: [],
-            context: [
-                'input' => $input,
-                'secrets' => $secrets,
-            ],
+            context: $this->resultContext($input, $cacheKey),
         );
     }
 
@@ -76,28 +87,65 @@ class WorkflowFake implements WorkflowExecutor
 
         yield new ExecutorEvent(
             kind: ExecutorEventKind::WorkflowStarted,
+            timestampMs: self::TIMESTAMP_MS,
             agentName: null,
+            message: null,
             event: new WorkflowStartedEvent(),
+            runIdentifier: self::RUN_IDENTIFIER,
+            eventIdentifier: 1,
         );
 
         yield new ExecutorEvent(
             kind: ExecutorEventKind::WorkflowCompleted,
+            timestampMs: self::TIMESTAMP_MS + 1,
             agentName: null,
-            event: new WorkflowCompletedEvent(output: $output),
+            message: null,
+            event: new WorkflowCompletedEvent(output: $output, durationMs: 0),
+            runIdentifier: self::RUN_IDENTIFIER,
+            eventIdentifier: 2,
         );
     }
 
     public function executeStreamToResult(string $sourceBase64, array $input = [], array $secrets = [], ?string $cacheKey = null): WorkflowResult
     {
-        $this->record($sourceBase64, $input, $secrets, $cacheKey);
+        $history = new RetainedExecutorEventHistory($this->limits);
+        $output = null;
+        $terminalEvent = null;
+
+        foreach ($this->executeStream($sourceBase64, $input, $secrets, $cacheKey) as $event) {
+            $history->observe($event);
+
+            if ($event->kind === ExecutorEventKind::WorkflowCompleted) {
+                $output = $event->output();
+                $terminalEvent = $event;
+            }
+        }
+
+        if ($terminalEvent === null
+            || $terminalEvent->runIdentifier === null
+            || $terminalEvent->eventIdentifier === null) {
+            throw new \LogicException('Workflow fake did not produce a terminal event with transport identity.');
+        }
+
+        $historyLimitFailure = $history->limitFailure();
+
+        if ($historyLimitFailure !== null) {
+            throw new WorkflowExecutionException(
+                sprintf('%s The terminal `%s` event was observed.', $historyLimitFailure, $terminalEvent->kind->value),
+                runIdentifier: $terminalEvent->runIdentifier,
+                eventKind: $terminalEvent->kind,
+                eventIdentifier: $terminalEvent->eventIdentifier,
+            );
+        }
 
         return new WorkflowResult(
-            output: $this->resolveOutput($sourceBase64, $input, $secrets),
-            history: [],
-            context: [
-                'input' => $input,
-                'secrets' => $secrets,
-            ],
+            output: $output,
+            history: $history->entries(),
+            context: $this->resultContext($input, $cacheKey, $history->count()),
+            transportIdentity: new WorkflowTransportIdentity(
+                runIdentifier: $terminalEvent->runIdentifier,
+                terminalEventIdentifier: $terminalEvent->eventIdentifier,
+            ),
         );
     }
 
@@ -106,8 +154,10 @@ class WorkflowFake implements WorkflowExecutor
         $this->record($sourceBase64, [], $secrets);
 
         return new WorkflowValidationResult(
+            valid: true,
+            details: null,
             context: [
-                'secrets' => $secrets,
+                'secret_count' => count($secrets),
             ],
         );
     }
@@ -117,7 +167,10 @@ class WorkflowFake implements WorkflowExecutor
         $this->record($sourceBase64, [], []);
         $decodedSource = base64_decode($sourceBase64, true);
 
-        return new WorkflowFormatResult(formattedSource: $decodedSource === false ? '' : $decodedSource);
+        return new WorkflowFormatResult(
+            valid: true,
+            formattedSource: $decodedSource === false ? '' : $decodedSource,
+        );
     }
 
     public function assertExecuted(int $count = -1): self
@@ -180,6 +233,19 @@ class WorkflowFake implements WorkflowExecutor
     public function executionCount(): int
     {
         return count($this->recorded);
+    }
+
+    private function resultContext(
+        array $input,
+        ?string $cacheKey,
+        int $retainedHistoryEventCount = 0,
+    ): WorkflowResultContext
+    {
+        return new WorkflowResultContext(
+            inputCount: count($input),
+            cacheKeyProvided: $cacheKey !== null && trim($cacheKey) !== '',
+            retainedHistoryEventCount: $retainedHistoryEventCount,
+        );
     }
 
     private function record(string $sourceBase64, array $input, array $secrets, ?string $cacheKey = null): void

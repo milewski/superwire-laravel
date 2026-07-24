@@ -4,15 +4,19 @@ declare(strict_types = 1);
 
 namespace Superwire\Laravel\Data\Events;
 
+use Superwire\Laravel\Enums\McpOperation;
+
 final readonly class McpCallStartedEvent
 {
+    /**
+     * @param list<string> $argumentNames
+     */
     public function __construct(
-        public string $operation,
+        public McpOperation $operation,
         public string $targetName,
-        public mixed $arguments,
-        public ?string $serverName = null,
-        public ?string $itemName = null,
-        public mixed $inputSchema = null,
+        public string $serverName,
+        public string $itemName,
+        public array $argumentNames,
     )
     {
     }
@@ -20,25 +24,22 @@ final readonly class McpCallStartedEvent
     public static function fromArray(array $data): self
     {
         return new self(
-            operation: $data[ 'operation' ],
+            operation: McpOperation::from($data[ 'operation' ]),
             targetName: $data[ 'target_name' ],
-            arguments: $data[ 'arguments' ] ?? $data[ 'params' ] ?? null,
-            serverName: $data[ 'server_name' ] ?? null,
-            itemName: $data[ 'item_name' ] ?? null,
-            inputSchema: $data[ 'input_schema' ] ?? null,
+            serverName: $data[ 'server_name' ],
+            itemName: $data[ 'item_name' ],
+            argumentNames: $data[ 'argument_names' ],
         );
     }
 
     public function toArray(): array
     {
         return [
-            'operation' => $this->operation,
+            'operation' => $this->operation->value,
             'target_name' => $this->targetName,
             'server_name' => $this->serverName,
             'item_name' => $this->itemName,
-            'arguments' => $this->arguments,
-            'params' => $this->arguments,
-            'input_schema' => $this->inputSchema,
+            'argument_names' => $this->argumentNames,
         ];
     }
 }

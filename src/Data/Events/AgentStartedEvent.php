@@ -21,7 +21,7 @@ final readonly class AgentStartedEvent
     {
         return new self(
             model: $data[ 'model' ],
-            tools: $data[ 'tools' ] ?? [],
+            tools: $data[ 'tools' ],
             iterationIndex: $data[ 'iteration_index' ] ?? null,
         );
     }

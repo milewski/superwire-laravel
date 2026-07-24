@@ -4,11 +4,13 @@ declare(strict_types = 1);
 
 namespace Superwire\Laravel\Data\Events;
 
+use Superwire\Laravel\Enums\McpImportKind;
+
 final readonly class PlannedMcpImport
 {
     public function __construct(
         public string $name,
-        public string $kind,
+        public McpImportKind $kind,
         public string $serverName,
         public string $itemName,
     )
@@ -19,7 +21,7 @@ final readonly class PlannedMcpImport
     {
         return new self(
             name: $payload[ 'name' ],
-            kind: $payload[ 'kind' ],
+            kind: McpImportKind::from($payload[ 'kind' ]),
             serverName: $payload[ 'server_name' ],
             itemName: $payload[ 'item_name' ],
         );
@@ -29,7 +31,7 @@ final readonly class PlannedMcpImport
     {
         return [
             'name' => $this->name,
-            'kind' => $this->kind,
+            'kind' => $this->kind->value,
             'server_name' => $this->serverName,
             'item_name' => $this->itemName,
         ];
@@ -45,7 +47,7 @@ final readonly class WorkflowPlannedEvent
     public function __construct(
         public array $agentExecutionOrder,
         public array $mcpImports,
-        public mixed $steps = [],
+        public mixed $steps,
     )
     {
     }
@@ -53,12 +55,12 @@ final readonly class WorkflowPlannedEvent
     public static function fromArray(array $data): self
     {
         return new self(
-            agentExecutionOrder: $data[ 'agent_execution_order' ] ?? [],
+            agentExecutionOrder: $data[ 'agent_execution_order' ],
             mcpImports: array_map(
                 static fn (array $import): PlannedMcpImport => PlannedMcpImport::fromArray($import),
-                $data[ 'mcp_imports' ] ?? [],
+                $data[ 'mcp_imports' ],
             ),
-            steps: $data[ 'steps' ] ?? [],
+            steps: $data[ 'steps' ],
         );
     }
 

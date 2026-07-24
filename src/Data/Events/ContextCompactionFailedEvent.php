@@ -8,7 +8,7 @@ final readonly class ContextCompactionFailedEvent
 {
     public function __construct(
         public string $message,
-        public int $durationMs = 0,
+        public int $durationMs,
     )
     {
     }
@@ -17,18 +17,14 @@ final readonly class ContextCompactionFailedEvent
     {
         return new self(
             message: $message,
-            durationMs: $data[ 'duration_ms' ] ?? 0,
+            durationMs: $data[ 'duration_ms' ],
         );
     }
 
     public function toArray(): array
     {
-        $data = [];
-
-        if ($this->durationMs > 0) {
-            $data[ 'duration_ms' ] = $this->durationMs;
-        }
-
-        return $data;
+        return [
+            'duration_ms' => $this->durationMs,
+        ];
     }
 }

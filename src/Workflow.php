@@ -115,11 +115,7 @@ final class Workflow
             return $result;
         }
 
-        return new WorkflowResult(
-            output: $this->mapOutput($result->output),
-            history: $result->history,
-            context: $result->context,
-        );
+        return $result->withOutput($this->mapOutput($result->output));
     }
 
     /**
@@ -148,11 +144,7 @@ final class Workflow
             return $result;
         }
 
-        return new WorkflowResult(
-            output: $this->mapOutput($result->output),
-            history: $result->history,
-            context: $result->context,
-        );
+        return $result->withOutput($this->mapOutput($result->output));
     }
 
     public function validate(): WorkflowValidationResult
